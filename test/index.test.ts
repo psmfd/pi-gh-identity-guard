@@ -17,7 +17,7 @@
  * behaviour.
  */
 
-import { test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -25,6 +25,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { Executor } from "../lib/identity.ts";
+
+// File-serial fixture: exercise the real user-layer resolver without reading
+// operator settings. HOME/USERPROFILE are process-global; do not run these
+// cases concurrently. Each test begins with an absent user fallback.
+const home = await mkdtemp(join(tmpdir(), "ghig-index-home-"));
+const savedHome = process.env.HOME;
+const savedUserProfile = process.env.USERPROFILE;
+process.env.HOME = home;
+process.env.USERPROFILE = home;
+const settingsDir = join(home, ".pi", "agent");
+const settingsPath = join(settingsDir, "settings.json");
+beforeEach(async () => { await rm(settingsPath, { force: true }); });
+after(async () => {
+  if (savedHome === undefined) delete process.env.HOME;
+  else process.env.HOME = savedHome;
+  if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = savedUserProfile;
+  await rm(home, { recursive: true, force: true });
+});
 
 const mod = await import("../index.ts");
 
@@ -250,6 +269,28 @@ test("untracked .pi/expected-identity emits warning and blocks without fallback 
     assert.equal(warnings.length, 1, "exactly one untracked-pin warning fired");
   });
 });
+
+for (const scenario of [
+  { name: "matching login permits", login: "fixture-user", rejectProbe: false, block: false },
+  { name: "mismatching login blocks", login: "other-user", rejectProbe: false, block: true },
+  { name: "failed probe blocks", login: "fixture-user", rejectProbe: true, block: true },
+]) {
+  test(`user fallback: ${scenario.name} after ignoring an untracked pin`, async () => {
+    await fs.mkdir(settingsDir, { recursive: true });
+    await fs.writeFile(settingsPath, JSON.stringify({
+      extensionSettings: { ghIdentityGuard: { expectedIdentity: "fixture-user" } },
+    }));
+    await withRepo("untrusted-user\n", async (cwd) => {
+      const { executor, probeCount } = makeExecutor({ ...scenario, pinTracked: false });
+      const handler = getToolCallHandler(executor);
+      const { ctx, calls } = makeCtx(cwd);
+      const result = await handler(bashEvent("git push"), ctx) as { block?: boolean } | undefined;
+      assert.equal(result?.block === true, scenario.block);
+      assert.equal(probeCount(), 1, "user fallback still requires a fresh identity probe");
+      assert.ok(calls.some((call) => UNTRACKED_PIN_RE.test(call.message)));
+    });
+  });
+}
 
 test("non-mutating command does not emit the empty-pin warning even with empty pin", async () => {
   await withRepo("-invalid\n", async (cwd) => {

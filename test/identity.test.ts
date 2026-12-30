@@ -2,7 +2,7 @@
  * gh-identity-guard — identity resolution unit tests.
  */
 
-import { test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -16,6 +16,31 @@ import {
   resolveExpectedIdentity,
   resolveIdentity,
 } from "../lib/identity.ts";
+
+// File-serial fixture: user-layer fallback remains real, but only synthetic
+// settings are visible. Do not run cases concurrently with shared HOME.
+const home = await mkdtemp(join(tmpdir(), "ghig-resolve-home-"));
+const savedHome = process.env.HOME;
+const savedUserProfile = process.env.USERPROFILE;
+process.env.HOME = home;
+process.env.USERPROFILE = home;
+const settingsDir = join(home, ".pi", "agent");
+const settingsPath = join(settingsDir, "settings.json");
+beforeEach(async () => { await rm(settingsPath, { force: true }); });
+after(async () => {
+  if (savedHome === undefined) delete process.env.HOME;
+  else process.env.HOME = savedHome;
+  if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = savedUserProfile;
+  await rm(home, { recursive: true, force: true });
+});
+
+async function setUserIdentity(expectedIdentity: unknown): Promise<void> {
+  await fs.mkdir(settingsDir, { recursive: true });
+  await fs.writeFile(settingsPath, JSON.stringify({
+    extensionSettings: { ghIdentityGuard: { expectedIdentity } },
+  }));
+}
 
 async function makeRepo(): Promise<{ root: string; cleanup: () => Promise<void> }> {
   const root = await mkdtemp(join(tmpdir(), "ghig-resolve-"));
@@ -48,17 +73,7 @@ const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 test("resolveExpectedIdentity: returns null when neither layer is set", async () => {
   const { root, cleanup } = await makeRepo();
   try {
-    // No .pi/expected-identity, and we cannot easily test the user-layer
-    // fallback in isolation — its absence in the test homedir returns null.
-    const result = await resolveExpectedIdentity(root, trackingExecutor());
-    // Result may be null OR may pick up the operator's actual settings.json.
-    // Assert only the shape: either null or an array of valid logins.
-    if (result !== null) {
-      assert.ok(Array.isArray(result));
-      for (const l of result) {
-        assert.equal(typeof l, "string");
-      }
-    }
+    assert.equal(await resolveExpectedIdentity(root, trackingExecutor()), null);
   } finally {
     await cleanup();
   }
@@ -94,13 +109,7 @@ test("resolveExpectedIdentity: per-repo file with only invalid logins returns nu
       join(root, ".pi", "expected-identity"),
       "-invalid\nalso--invalid\n",
     );
-    // Both filtered out → null (falls back to user-layer which may or may not be set).
-    // We just assert it's not the invalid logins.
-    const result = await resolveExpectedIdentity(root, trackingExecutor());
-    if (result !== null) {
-      assert.equal(result.includes("-invalid"), false);
-      assert.equal(result.includes("also--invalid"), false);
-    }
+    assert.equal(await resolveExpectedIdentity(root, trackingExecutor()), null);
   } finally {
     await cleanup();
   }
@@ -128,6 +137,7 @@ test("resolveIdentity: untracked per-repo file is ignored (#306)", async () => {
     assert.equal(result.perRepoFileTrackingIndeterminate, false);
     assert.equal(result.perRepoFilePresentButEmpty, false);
     assert.equal(result.perRepoFilePresentButUnreadable, false);
+    assert.equal(result.logins, null);
   } finally {
     await cleanup();
   }
@@ -142,6 +152,7 @@ test("resolveIdentity: indeterminate tracking check is ignored (#306)", async ()
     assert.equal(result.perRepoFileTrackingIndeterminate, true);
     assert.equal(result.perRepoFilePresentButEmpty, false);
     assert.equal(result.perRepoFilePresentButUnreadable, false);
+    assert.equal(result.logins, null);
   } finally {
     await cleanup();
   }
@@ -261,11 +272,7 @@ test("resolveIdentity: per-repo file present but all-invalid sets the empty flag
     // The two diagnostics are mutually exclusive: empty-but-readable is not
     // unreadable.
     assert.equal(result.perRepoFilePresentButUnreadable, false);
-    // logins falls through to the user layer (may be null or operator's
-    // real settings) — assert only that it is NOT the invalid entries.
-    if (result.logins !== null) {
-      assert.equal(result.logins.includes("-invalid"), false);
-    }
+    assert.equal(result.logins, null, "empty repository pin has no user fallback");
   } finally {
     await cleanup();
   }
@@ -319,3 +326,49 @@ test(
     }
   },
 );
+
+for (const value of ["fixture-user", ["fixture-user", "fixture-bot"]]) {
+  test(`user fallback resolves a ${typeof value === "string" ? "string" : "list"}`, async () => {
+    const { root, cleanup } = await makeRepo();
+    try {
+      await setUserIdentity(value);
+      assert.deepEqual(await resolveExpectedIdentity(root, trackingExecutor()),
+        typeof value === "string" ? [value] : value);
+      await fs.writeFile(join(root, ".pi", "expected-identity"), "repo-user\n");
+      assert.deepEqual(await resolveExpectedIdentity(root, trackingExecutor()), ["repo-user"],
+        "tracked repository pin takes precedence over user settings");
+    } finally {
+      await cleanup();
+    }
+  });
+}
+
+test("invalid user fallback and hostile project settings cannot supply identity", async () => {
+  const { root, cleanup } = await makeRepo();
+  try {
+    await fs.writeFile(join(root, ".pi", "settings.json"), JSON.stringify({
+      extensionSettings: { ghIdentityGuard: { expectedIdentity: "project-attacker" } },
+    }));
+    assert.equal(await resolveExpectedIdentity(root, trackingExecutor()), null);
+    for (const value of [null, 42, {}, "-invalid", ["also--invalid"]]) {
+      await setUserIdentity(value);
+      assert.equal(await resolveExpectedIdentity(root, trackingExecutor()), null);
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
+for (const status of ["tracked", "untracked", "throw"] as const) {
+  test(`user fallback after ${status === "tracked" ? "empty" : status} repository pin`, async () => {
+    const { root, cleanup } = await makeRepo();
+    try {
+      await setUserIdentity("fixture-user");
+      await fs.writeFile(join(root, ".pi", "expected-identity"),
+        status === "tracked" ? "-invalid\n" : "repo-user\n");
+      assert.deepEqual(await resolveExpectedIdentity(root, trackingExecutor(status)), ["fixture-user"]);
+    } finally {
+      await cleanup();
+    }
+  });
+}
